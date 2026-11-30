@@ -29,6 +29,19 @@ describe('r2', () => {
     expect(await getObject('does-not-exist')).toBeNull();
     expect(await headObject('does-not-exist')).toBeNull();
   });
+  it('releases the connection when a body is destroyed unread', async () => {
+    // Larger than the stream buffers, so the download is still in flight when the body is destroyed.
+    const content = Buffer.alloc(1024 * 1024, 'x');
+    await putObject('unread/big.bin', content);
+    // The SDK allows 50 connections at once; one more discarded body than that would hang if any were kept.
+    const connectionLimit = 50;
+    for (let i = 0; i <= connectionLimit; i++) {
+      const out = await getObject('unread/big.bin');
+      out!.body.destroy();
+    }
+    const out = await getObject('unread/big.bin');
+    expect((await streamToBuffer(out!.body)).equals(content)).toBe(true);
+  });
   it('lists and deletes a prefix', async () => {
     await putObject('p/x', Buffer.from('1'));
     await putObject('p/y', Buffer.from('2'));
@@ -40,8 +53,12 @@ describe('r2', () => {
   });
 });
 
-async function streamToString(r: Readable) {
+async function streamToBuffer(r: Readable) {
   const chunks: Buffer[] = [];
   for await (const c of r) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
+}
+
+async function streamToString(r: Readable) {
+  return (await streamToBuffer(r)).toString('utf8');
 }

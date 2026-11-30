@@ -25,6 +25,17 @@ export const s3 = new S3Client({
     secretAccessKey: config.R2_SECRET_ACCESS_KEY,
   },
   forcePathStyle: Boolean(config.R2_ENDPOINT),
+  // Checksum validation wraps each download in a stream whose destroy() leaves the
+  // connection underneath checked out, so a body discarded unread would hold one of
+  // the SDK's 50 connections until the server closes it.
+  responseChecksumValidation: 'WHEN_REQUIRED',
+  requestHandler: {
+    // Covers waiting for a free connection as well as opening one.
+    connectionTimeout: 5_000,
+    // Time allowed until the response headers arrive; streaming the body is not limited.
+    requestTimeout: 30_000,
+    throwOnRequestTimeout: true,
+  },
 });
 
 export async function putObject(key: string, body: Buffer | Readable, contentType = 'application/octet-stream') {
