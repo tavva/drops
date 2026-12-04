@@ -1,14 +1,17 @@
 // ABOUTME: Verifies safe deterministic packaging of local files, directories, and existing ZIP archives.
 // ABOUTME: Covers metadata exclusions, limits, symlink refusal, cleanup, aborts, and process signals.
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import { mkdtemp, mkdir, readFile, rename, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import yazl from 'yazl';
 
 import { packageSource } from '../src/packageSource.js';
 
@@ -19,6 +22,13 @@ async function temporaryDirectory(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'drops-cli-package-test-'));
   temporaryDirectories.push(directory);
   return directory;
+}
+
+async function writeZip(path: string, entry: string, body: string): Promise<void> {
+  const zip = new yazl.ZipFile();
+  zip.addBuffer(Buffer.from(body), entry);
+  zip.end();
+  await pipeline(zip.outputStream, createWriteStream(path));
 }
 
 async function zipEntries(path: string): Promise<string[]> {
@@ -93,10 +103,8 @@ describe('packageSource', () => {
 
   it('snapshots an existing zip without modifying or deleting it and checks compressed size', async () => {
     const root = await temporaryDirectory();
-    const text = join(root, 'source.txt');
     const zip = join(root, 'source.zip');
-    await writeFile(text, 'hello');
-    await execFileAsync('zip', ['-q', '-j', zip, text]);
+    await writeZip(zip, 'source.txt', 'hello');
     const before = await readFile(zip);
 
     const packaged = await packageSource(zip);
@@ -113,10 +121,8 @@ describe('packageSource', () => {
     'uploads a private zip snapshot when the original is changed by %s after packaging',
     async (mutation) => {
       const root = await temporaryDirectory();
-      const text = join(root, 'source.txt');
       const zip = join(root, 'source.zip');
-      await writeFile(text, 'hello');
-      await execFileAsync('zip', ['-q', '-j', zip, text]);
+      await writeZip(zip, 'source.txt', 'hello');
       const original = await readFile(zip);
       const packaged = await packageSource(zip);
 
@@ -293,8 +299,11 @@ describe('packageSource', () => {
         beforeOpenSources: async () => {
           if (mutation === 'delete') await rm(file);
           if (mutation === 'replace') {
-            await rm(file);
-            await writeFile(file, 'original');
+            // Writing the replacement before the swap guarantees a new inode; deleting first
+            // lets Linux reuse the old inode with identical size and timestamps.
+            const replacement = join(source, 'replacement.html');
+            await writeFile(replacement, 'original');
+            await rename(replacement, file);
           }
           if (mutation === 'grow') await writeFile(file, 'original plus more');
           if (mutation === 'symlink') {
