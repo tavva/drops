@@ -1,9 +1,9 @@
-// ABOUTME: Folder CRUD + tree operations. Structural mutations take a transaction-scoped advisory lock.
+// ABOUTME: Folder CRUD, tree and slash-path operations. Structural mutations take a transaction-scoped advisory lock.
 // ABOUTME: resolveReparentName is exported for unit testing of the delete-time collision rule.
 import { and, eq, isNull, sql, asc } from 'drizzle-orm';
 import { db } from '@/db';
 import { drops, dropViewers, folders } from '@/db/schema';
-import { cleanFolderName } from '@/lib/folderName';
+import { cleanFolderName, compareFolderPaths, InvalidFolderPath, parseFolderPath } from '@/lib/folderName';
 import { normaliseEmail } from '@/lib/email';
 import type { DropListItem } from '@/services/drops';
 import { listAllVisibleUnpaged } from '@/services/drops';
@@ -79,6 +79,24 @@ export function resolveReparentName(base: string, deletedParentName: string, tak
   throw new Error('could not resolve reparent name — too many collisions');
 }
 
+async function insertFolder(tx: Tx, userId: string, name: string, parentId: string | null): Promise<Folder> {
+  try {
+    const [row] = await tx.insert(folders).values({ name, parentId, createdBy: userId }).returning();
+    return toFolder(row!);
+  } catch (e: unknown) {
+    if (isUniqueViolation(e)) throw new FolderNameTaken();
+    throw e;
+  }
+}
+
+async function findChildFolderId(q: Tx | typeof db, parentId: string | null, name: string): Promise<string | null> {
+  const rows = await q.select({ id: folders.id }).from(folders).where(and(
+    eq(folders.name, name),
+    parentId === null ? isNull(folders.parentId) : eq(folders.parentId, parentId),
+  ));
+  return rows[0]?.id ?? null;
+}
+
 export async function createFolder(userId: string, rawName: string, parentId?: string | null): Promise<Folder> {
   const name = cleanFolderName(rawName);
   return db.transaction(async (tx) => {
@@ -87,16 +105,67 @@ export async function createFolder(userId: string, rawName: string, parentId?: s
       const parent = await tx.select().from(folders).where(eq(folders.id, parentId));
       if (parent.length === 0) throw new FolderParentNotFound();
     }
-    try {
-      const [row] = await tx.insert(folders).values({
-        name, parentId: parentId ?? null, createdBy: userId,
-      }).returning();
-      return toFolder(row!);
-    } catch (e: unknown) {
-      if (isUniqueViolation(e)) throw new FolderNameTaken();
-      throw e;
-    }
+    return insertFolder(tx, userId, name, parentId ?? null);
   });
+}
+
+// Creates the folder at a slash path and any missing folders above it, like `mkdir -p`.
+// `created` is false when the folder already existed, in which case nothing changes.
+export async function ensureFolderPath(
+  userId: string,
+  rawPath: string,
+): Promise<{ id: string; path: string; created: boolean }> {
+  const names = parseFolderPath(rawPath);
+  if (names.length === 0) throw new InvalidFolderPath('the top level always exists');
+  return db.transaction(async (tx) => {
+    await acquireStructuralLock(tx);
+    let parentId: string | null = null;
+    let created = false;
+    for (const name of names) {
+      const existingId: string | null = await findChildFolderId(tx, parentId, name);
+      if (existingId !== null) {
+        parentId = existingId;
+        continue;
+      }
+      parentId = (await insertFolder(tx, userId, name, parentId)).id;
+      created = true;
+    }
+    return { id: parentId!, path: names.join('/'), created };
+  });
+}
+
+// Resolves a slash path to a folder id, or null for the top level (`/`).
+// Throws FolderNotFound when any folder along the path is missing.
+export async function resolveFolderPath(rawPath: string): Promise<string | null> {
+  let parentId: string | null = null;
+  for (const name of parseFolderPath(rawPath)) {
+    const id: string | null = await findChildFolderId(db, parentId, name);
+    if (id === null) throw new FolderNotFound();
+    parentId = id;
+  }
+  return parentId;
+}
+
+// The full slash path of every folder, such as `Clients/Northwind`, keyed by folder id.
+export async function folderPathsById(): Promise<Map<string, string>> {
+  const rows = await db.select({ id: folders.id, name: folders.name, parentId: folders.parentId }).from(folders);
+  const rowsById = new Map(rows.map((r) => [r.id, r]));
+  const paths = new Map<string, string>();
+  const pathOf = (id: string): string => {
+    const known = paths.get(id);
+    if (known !== undefined) return known;
+    const row = rowsById.get(id)!;
+    const path = row.parentId === null ? row.name : `${pathOf(row.parentId)}/${row.name}`;
+    paths.set(id, path);
+    return path;
+  };
+  for (const r of rows) pathOf(r.id);
+  return paths;
+}
+
+// Every folder's full slash path, each folder directly above its subfolders.
+export async function listFolderPaths(): Promise<string[]> {
+  return [...(await folderPathsById()).values()].sort(compareFolderPaths);
 }
 
 async function isDescendantOf(tx: Tx, candidateAncestor: string, start: string | null): Promise<boolean> {

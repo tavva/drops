@@ -30,7 +30,9 @@ describe('root help', () => {
     expect(result.stdout).toContain('drops init --instance https://drops.example.com');
     expect(result.stdout).toContain('drops login\n');
     expect(result.stdout).toContain('drops deploy ./dist --name preview');
-    for (const command of ['login', 'init', 'deploy', 'list', 'view', 'open', 'pull', 'auth status', 'logout']) {
+    for (const command of [
+      'login', 'init', 'deploy', 'list', 'view', 'open', 'pull', 'folder create', 'folder list', 'move', 'auth status', 'logout',
+    ]) {
       expect(result.stdout).toContain(command);
     }
     expect(result.stdout).toContain('drops help --json');
@@ -63,6 +65,9 @@ describe('root help', () => {
         'view',
         'open',
         'pull',
+        'folder create',
+        'folder list',
+        'move',
         'auth status',
         'logout',
       ]);
@@ -77,8 +82,17 @@ describe('root help', () => {
       });
       expect(help.commands[2]).toMatchObject({
         name: 'deploy',
-        usage: 'drops deploy <path> --name <name> [--instance <origin>] [--json]',
+        usage: 'drops deploy <path> --name <name> [--folder <path>] [--instance <origin>] [--json]',
       });
+      expect(help.commands[2].options).toContainEqual({
+        syntax: '--folder <path>',
+        description: expect.stringContaining('Drops folder'),
+      });
+      expect(help.commands.slice(7, 10)).toEqual([
+        expect.objectContaining({ name: 'folder create', usage: 'drops folder create <path> [--instance <origin>] [--json]' }),
+        expect.objectContaining({ name: 'folder list', usage: 'drops folder list [--instance <origin>] [--json]' }),
+        expect.objectContaining({ name: 'move', usage: 'drops move <name|owner/name> <path> [--instance <origin>] [--json]' }),
+      ]);
       expect(help.commands[2].options.length).toBeGreaterThan(0);
       expect(help.commands[2].examples.length).toBeGreaterThan(0);
     },
@@ -99,6 +113,10 @@ describe('command help', () => {
     [['pull', '--help'], 'pull'],
     [['help', 'pull'], 'pull'],
     [['help', 'list'], 'list'],
+    [['folder', 'create', '--help'], 'folder create'],
+    [['help', 'folder', 'list'], 'folder list'],
+    [['move', '--help'], 'move'],
+    [['help', 'move'], 'move'],
     [['login', '--help'], 'login'],
     [['init', '--help'], 'init'],
     [['logout', '--help'], 'logout'],
@@ -128,12 +146,25 @@ describe('command help', () => {
       command: {
         name: 'deploy',
         summary: expect.any(String),
-        usage: 'drops deploy <path> --name <name> [--instance <origin>] [--json]',
+        usage: 'drops deploy <path> --name <name> [--folder <path>] [--instance <origin>] [--json]',
         arguments: expect.any(Array),
         options: expect.any(Array),
         examples: expect.any(Array),
         notes: expect.any(Array),
       },
     });
+  });
+});
+
+describe('root help layout', () => {
+  it('aligns every command summary, including two-word commands', async () => {
+    const result = await invoke(['--help']);
+    const lines = result.stdout.split('\n');
+    const start = lines.indexOf('Commands:') + 1;
+    const commandLines = lines.slice(start, lines.indexOf('', start));
+    expect(commandLines).toHaveLength(12);
+    expect(commandLines).toContainEqual(expect.stringMatching(/^ {2}folder create +Create a Drops folder/u));
+    // Command names are lower case and every summary starts with a capital letter.
+    expect(new Set(commandLines.map((line) => line.search(/[A-Z]/u))).size).toBe(1);
   });
 });

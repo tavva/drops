@@ -78,6 +78,10 @@ drops view preview
 drops view preview assets/app.js
 drops open preview
 drops pull alice/report ./report
+drops folder create Clients/Northwind
+drops folder list
+drops deploy ./dist --name preview --folder Clients/Northwind
+drops move alice/report Clients
 drops auth status --json
 drops logout
 ```
@@ -102,6 +106,30 @@ directory (default `./<name>`); `owner/name` pulls a drop shared with you. The
 files arrive in a hidden staging directory that is renamed into place only once
 every file is present, so a failed pull leaves nothing behind. If the drop is
 redeployed during the pull, it restarts once with the new version.
+
+### Drops folders
+
+Drops folders are the folders on the Drops dashboard. They are shared by
+everyone on the instance and have nothing to do with the local directories you
+deploy. Name one by its path from the top level, with names separated by `/`,
+such as `Clients/Northwind`; `/` alone means the top level.
+
+- `drops folder create <path>` creates a Drops folder and any missing parent
+  folders. If the folder already exists it succeeds without change; `--json`
+  reports `created: false`.
+- `drops folder list` lists every Drops folder by its full path, including
+  empty ones, each directly above its subfolders.
+- `drops deploy <path> --name <name> --folder <path>` files the drop in an
+  existing Drops folder, whether the drop is new or already exists. If the
+  folder does not exist the deploy stops before uploading anything; create the
+  folder first. Without `--folder`, redeploying leaves the drop in its current
+  folder.
+- `drops move <name|owner/name> <path>` moves a drop into a Drops folder, or to
+  the top level with `/`. As on the dashboard, you can move any drop you can
+  view, including other people's.
+- `drops list` and `drops list --all` show each drop's Drops folder; with
+  `--json` each drop has a `folder` field holding the path, or `null` at the
+  top level.
 
 These commands use the same viewing permissions as the website and accept
 `--instance`. Browser access is scoped to the selected drop; revoking the CLI

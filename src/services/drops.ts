@@ -27,6 +27,7 @@ export interface DropSummary {
   viewMode: ViewMode;
   includeDomain: boolean;
   currentVersion: string | null;
+  folderId: string | null;
   createdAt: Date;
   updatedAt: Date;
   version: {
@@ -123,7 +124,6 @@ export async function listByOwner(ownerId: string): Promise<DropSummary[]> {
 
 export interface DropListItem extends DropSummary {
   ownerUsername: string | null;
-  folderId: string | null;
 }
 
 type VisibleRow = {
@@ -144,6 +144,7 @@ function toListItem(row: VisibleRow): DropListItem {
     viewMode: row.view_mode as ViewMode,
     includeDomain: row.include_domain,
     currentVersion: row.current_version,
+    folderId: row.folder_id,
     // Raw queries return timestamps as strings; convert them to match DropSummary.
     createdAt: new Date(row.created_at),
     updatedAt: new Date(row.updated_at),
@@ -152,7 +153,6 @@ function toListItem(row: VisibleRow): DropListItem {
       fileCount: row.file_count!, entryPath: row.entry_path, createdAt: new Date(row.v_created_at!),
     } : null,
     ownerUsername: row.username,
-    folderId: row.folder_id,
   };
 }
 
@@ -257,6 +257,7 @@ function toSummary(
     viewMode: d.viewMode as ViewMode,
     includeDomain: d.includeDomain,
     currentVersion: d.currentVersion,
+    folderId: d.folderId,
     createdAt: d.createdAt,
     updatedAt: d.updatedAt,
     version: v

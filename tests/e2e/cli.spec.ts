@@ -167,6 +167,8 @@ test('built executable handles safe local commands without injected dependencies
         expect.objectContaining({ name: 'deploy', usage: expect.stringContaining('drops deploy') }),
         expect.objectContaining({ name: 'list', usage: expect.stringContaining('drops list') }),
         expect.objectContaining({ name: 'pull', usage: expect.stringContaining('drops pull') }),
+        expect.objectContaining({ name: 'folder create', usage: expect.stringContaining('drops folder create') }),
+        expect.objectContaining({ name: 'move', usage: expect.stringContaining('drops move') }),
       ]),
     });
 
@@ -188,7 +190,7 @@ test('built executable handles safe local commands without injected dependencies
         message: 'Provide the required --name.',
         instance: null,
         details: null,
-        usage: 'drops deploy <path> --name <name> [--instance <origin>] [--json]',
+        usage: 'drops deploy <path> --name <name> [--folder <path>] [--instance <origin>] [--json]',
         hint: 'Run drops deploy --help for full command details.',
         examples: ['drops deploy ./dist --name preview'],
       },
@@ -415,6 +417,72 @@ test('login, configure, deploy, serve, select instances, and revoke CLI access',
     const pullRefused = await runCli(['pull', 'other-user/other-site', join(temp, 'refused'), '--json'], childOptions);
     expect(pullRefused.exitCode).toBe(4);
     expect(parseJson(pullRefused)).toMatchObject({ error: { code: 'drop_not_found' } });
+
+    // Drops folders: create with mkdir -p semantics, list, deploy into one, and move drops between them.
+    const createdFolder = await runCli(['folder', 'create', 'Clients/Northwind', '--json'], childOptions);
+    expect(createdFolder.exitCode).toBe(0);
+    expect(parseJson(createdFolder)).toEqual({ instance: APP_ORIGIN, path: 'Clients/Northwind', created: true });
+    const existingFolder = await runCli(['folder', 'create', 'Clients/Northwind'], childOptions);
+    expect(existingFolder.exitCode).toBe(0);
+    expect(existingFolder.stdout).toBe('Drops folder Clients/Northwind already exists\n');
+    expect(parseJson(await runCli(['folder', 'create', 'Archive', '--json'], childOptions))).toMatchObject({ created: true });
+
+    const folderList = await runCli(['folder', 'list', '--json'], childOptions);
+    expect(folderList.exitCode).toBe(0);
+    expect(parseJson(folderList)).toEqual({
+      instance: APP_ORIGIN,
+      folders: [{ path: 'Archive' }, { path: 'Clients' }, { path: 'Clients/Northwind' }],
+    });
+
+    const { listPrefix } = await import('../../src/lib/r2');
+    const objectsBeforeMissingFolder = await listPrefix('drops/');
+    const missingFolder = await runCli(
+      ['deploy', './site', '--name', 'cli-preview', '--folder', 'Clients/Missing', '--json'],
+      childOptions,
+    );
+    expect(missingFolder.exitCode).toBe(4);
+    expect(parseJson(missingFolder)).toMatchObject({
+      error: { code: 'folder_not_found', examples: ['drops folder create Clients/Missing'] },
+    });
+    expect(missingFolder.stderr).not.toContain('Uploading');
+    expect(await listPrefix('drops/')).toEqual(objectsBeforeMissingFolder);
+
+    const filedDeploy = await runCli(
+      ['deploy', './site', '--name', 'cli-preview', '--folder', 'Clients/Northwind', '--json'],
+      childOptions,
+    );
+    expect(filedDeploy.exitCode).toBe(0);
+    const filedList = await runCli(['list', '--json'], childOptions);
+    expect(parseJson(filedList).drops).toEqual([
+      expect.objectContaining({ name: 'cli-preview', folder: 'Clients/Northwind' }),
+    ]);
+    const humanList = await runCli(['list'], childOptions);
+    expect(humanList.stdout).toMatch(/^cli-preview {2}.* {2}folder Clients\/Northwind\n$/u);
+
+    const hiddenMove = await runCli(['move', 'other-user/other-site', 'Archive', '--json'], childOptions);
+    expect(hiddenMove.exitCode).toBe(4);
+    expect(parseJson(hiddenMove)).toMatchObject({ error: { code: 'drop_not_found' } });
+    await setViewMode(otherDrop.dropId, 'authed');
+    const sharedMove = await runCli(['move', 'other-user/other-site', 'Archive', '--json'], childOptions);
+    expect(sharedMove.exitCode).toBe(0);
+    expect(parseJson(sharedMove)).toEqual({ instance: APP_ORIGIN, owner: 'other-user', name: 'other-site', folder: 'Archive' });
+
+    const missingMove = await runCli(['move', 'cli-preview', 'Nowhere', '--json'], childOptions);
+    expect(missingMove.exitCode).toBe(4);
+    expect(parseJson(missingMove)).toMatchObject({
+      error: { code: 'folder_not_found', examples: ['drops folder create Nowhere'] },
+    });
+    const topLevelMove = await runCli(['move', 'cli-preview', '/'], childOptions);
+    expect(topLevelMove.exitCode).toBe(0);
+    expect(topLevelMove.stdout).toBe('Moved cli-user/cli-preview to the top level\n');
+
+    const foldersAfterMoves = parseJson(await runCli(['list', '--all', '--json'], childOptions)).drops as Array<{
+      owner: string; name: string; folder: string | null;
+    }>;
+    expect(foldersAfterMoves.map((drop) => [`${drop.owner}/${drop.name}`, drop.folder]).sort()).toEqual([
+      ['cli-user/cli-preview', null],
+      ['other-user/other-site', 'Archive'],
+    ]);
 
     // The second instance deliberately implements only minimal v1 discovery, whoami, and deploy
     // endpoints. It proves exactly three client boundaries: exact discovery-origin equality,

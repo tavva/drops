@@ -1,16 +1,17 @@
 // ABOUTME: Integration coverage for the shared atomic deployment commit service.
-// ABOUTME: Exercises create, replace, concurrency, post-commit GC, and failed-commit cleanup semantics.
+// ABOUTME: Exercises create, replace, concurrency, folder filing, post-commit GC, and failed-commit cleanup.
 import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
 import { db } from '@/db';
-import { drops, dropVersions, users } from '@/db/schema';
+import { drops, dropVersions, folders, users } from '@/db/schema';
 import {
   commitDeployment,
   DeploymentCommitError,
   type DeploymentInput,
 } from '@/services/deployments';
 import { deleteDropWithPrefixes, findByOwnerAndName } from '@/services/drops';
+import { createFolder, FolderNotFound } from '@/services/folders';
 import { deletePrefix, listPrefix, putObject } from '@/lib/r2';
 import { resetBucket } from '../helpers/r2';
 
@@ -246,5 +247,68 @@ describe('commitDeployment', () => {
     expect(recreated.created).toBe(true);
     expect(recreated.dropId).not.toBe(initialResult.dropId);
     expect((await findByOwnerAndName(ownerId, 'site'))!.currentVersion).toBe(replacement.versionId);
+  });
+});
+
+describe('commitDeployment folders', () => {
+  beforeEach(async () => {
+    await db.delete(folders);
+  });
+
+  async function folderOf(dropId: string) {
+    const [drop] = await db.select({ folderId: drops.folderId }).from(drops).where(eq(drops.id, dropId));
+    return drop!.folderId;
+  }
+
+  it('files a new drop in the given folder', async () => {
+    const folder = await createFolder(ownerId, 'Clients');
+    const result = await commitDeployment(input({ folderId: folder.id }), { scheduleGc: vi.fn() });
+    expect(await folderOf(result.dropId)).toBe(folder.id);
+  });
+
+  it('moves an existing drop when a folder is given, including to the top level', async () => {
+    const first = await createFolder(ownerId, 'First');
+    const second = await createFolder(ownerId, 'Second');
+    const created = await commitDeployment(input({ folderId: first.id }), { scheduleGc: vi.fn() });
+
+    await commitDeployment(input({ folderId: second.id }), { scheduleGc: vi.fn() });
+    expect(await folderOf(created.dropId)).toBe(second.id);
+
+    await commitDeployment(input({ folderId: null }), { scheduleGc: vi.fn() });
+    expect(await folderOf(created.dropId)).toBeNull();
+  });
+
+  it('leaves an existing drop in its folder when no folder is given', async () => {
+    const folder = await createFolder(ownerId, 'Clients');
+    const created = await commitDeployment(input({ folderId: folder.id }), { scheduleGc: vi.fn() });
+    await commitDeployment(input(), { scheduleGc: vi.fn() });
+    expect(await folderOf(created.dropId)).toBe(folder.id);
+  });
+
+  it('commits nothing and removes the upload when the folder no longer exists', async () => {
+    const deployment = input({ folderId: randomUUID() });
+    await putObject(deployment.r2Prefix + 'index.html', Buffer.from('orphan'));
+    const logger = { error: vi.fn(), warn: vi.fn() };
+    const scheduleGc = vi.fn();
+
+    await expect(commitDeployment(deployment, { logger, scheduleGc })).rejects.toBeInstanceOf(FolderNotFound);
+
+    expect(await db.select().from(drops)).toHaveLength(0);
+    expect(await db.select().from(dropVersions)).toHaveLength(0);
+    expect(await listPrefix(deployment.r2Prefix)).toEqual([]);
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(scheduleGc).not.toHaveBeenCalled();
+  });
+
+  it('keeps an existing drop\'s version and folder when the new folder no longer exists', async () => {
+    const folder = await createFolder(ownerId, 'Clients');
+    const initial = input({ folderId: folder.id });
+    const created = await commitDeployment(initial, { scheduleGc: vi.fn() });
+
+    await expect(commitDeployment(input({ folderId: randomUUID() }), { scheduleGc: vi.fn() }))
+      .rejects.toBeInstanceOf(FolderNotFound);
+
+    const drop = await findByOwnerAndName(ownerId, 'site');
+    expect(drop).toMatchObject({ id: created.dropId, currentVersion: initial.versionId, folderId: folder.id });
   });
 });

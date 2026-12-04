@@ -25,6 +25,7 @@ import { cliApiAuthRoutes } from './cli/apiAuth';
 import { cliDeployRoute } from './cli/deploy';
 import { cliReadRoutes } from './cli/read';
 import { cliViewRoutes } from './cli/view';
+import { cliFolderRoutes } from './cli/folders';
 
 export async function registerAppHostRoutes(s: FastifyInstance): Promise<void> {
   await s.register(rootRoute);
@@ -34,6 +35,7 @@ export async function registerAppHostRoutes(s: FastifyInstance): Promise<void> {
   await s.register(cliDeployRoute);
   await s.register(cliReadRoutes);
   await s.register(cliViewRoutes);
+  await s.register(cliFolderRoutes);
   await s.register(loginRoute);
   await s.register(callbackRoute);
   await s.register(chooseUsernameRoute);

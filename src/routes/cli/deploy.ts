@@ -1,20 +1,24 @@
 // ABOUTME: Bearer-authenticated raw ZIP deployment API for local CLI clients.
-// ABOUTME: Streams archives through uploadZip, then delegates the atomic version swap to deployments.
+// ABOUTME: Checks any target folder before reading the body, then streams the archive and commits atomically.
 import { randomUUID } from 'node:crypto';
 import { Transform, type Readable } from 'node:stream';
 import type { FastifyInstance, FastifyPluginAsync, FastifyReply } from 'fastify';
 import { config } from '@/config';
 import { dropOriginFor } from '@/lib/dropHost';
 import { deletePrefix } from '@/lib/r2';
+import { InvalidFolderPath } from '@/lib/folderName';
 import { isValidSlug } from '@/lib/slug';
 import { requireCliToken } from '@/middleware/cliAuth';
 import { commitDeployment, DeploymentCommitError } from '@/services/deployments';
+import { FolderNotFound, resolveFolderPath } from '@/services/folders';
 import { detectEntryPath, UPLOAD_LIMITS } from '@/services/upload';
 import { UploadError, type UploadErrorCode } from '@/services/uploadErrors';
 import { uploadZip } from '@/services/uploadZip';
 
 type ApiErrorCode =
   | 'invalid_name'
+  | 'invalid_folder_path'
+  | 'folder_not_found'
   | 'invalid_content_type'
   | 'length_required'
   | 'invalid_content_length'
@@ -27,6 +31,8 @@ type ApiErrorCode =
 
 const messages: Record<ApiErrorCode, string> = {
   invalid_name: 'The drop name must be a valid slug',
+  invalid_folder_path: 'The folder must be a path such as Clients/Northwind, or / for the top level',
+  folder_not_found: 'No folder exists at that path',
   invalid_content_type: 'Content-Type must be application/zip',
   length_required: 'Content-Length is required',
   invalid_content_length: 'Content-Length must be an exact non-negative integer',
@@ -90,6 +96,7 @@ interface CliDeployRouteOptions {
 declare module 'fastify' {
   interface FastifyRequest {
     cliDeploymentLength?: number;
+    cliDeploymentFolderId?: string | null;
   }
 }
 
@@ -106,6 +113,20 @@ async function validateDeploymentMetadata(request: Parameters<typeof requireCliT
   }
   if (parsedLength.value > UPLOAD_LIMITS.totalBytes) return apiError(reply, 413, 'payload_too_large');
   request.cliDeploymentLength = parsedLength.value;
+}
+
+// Runs before the body is read, so a deployment to a missing folder uploads nothing.
+async function resolveDeploymentFolder(request: Parameters<typeof requireCliToken>[0], reply: FastifyReply) {
+  const { folder } = request.query as { folder?: unknown };
+  if (folder === undefined) return;
+  if (typeof folder !== 'string') return apiError(reply, 400, 'invalid_folder_path');
+  try {
+    request.cliDeploymentFolderId = await resolveFolderPath(folder);
+  } catch (error) {
+    if (error instanceof InvalidFolderPath) return apiError(reply, 400, 'invalid_folder_path');
+    if (error instanceof FolderNotFound) return apiError(reply, 404, 'folder_not_found');
+    throw error;
+  }
 }
 
 function rateLimitHook(check: ReturnType<FastifyInstance['createRateLimit']>) {
@@ -144,7 +165,13 @@ export const cliDeployRoute: FastifyPluginAsync<CliDeployRouteOptions> = async (
 
   app.post('/api/v1/drops/:name/deployments', {
     bodyLimit: UPLOAD_LIMITS.totalBytes,
-    onRequest: [unauthenticatedRateLimit, requireCliToken, tokenRateLimit, validateDeploymentMetadata],
+    onRequest: [
+      unauthenticatedRateLimit,
+      requireCliToken,
+      tokenRateLimit,
+      validateDeploymentMetadata,
+      resolveDeploymentFolder,
+    ],
     config: { skipCsrf: true, rateLimit: false },
   }, async (request, reply) => {
     const { name } = request.params as { name: string };
@@ -176,8 +203,10 @@ export const cliDeployRoute: FastifyPluginAsync<CliDeployRouteOptions> = async (
         r2Prefix,
         result,
         entryPath,
+        folderId: request.cliDeploymentFolderId,
       }, { logger: request.log });
     } catch (error) {
+      if (error instanceof FolderNotFound) return apiError(reply, 404, 'folder_not_found');
       if (error instanceof DeploymentCommitError) return apiError(reply, 500, 'commit_failed');
       throw error;
     }

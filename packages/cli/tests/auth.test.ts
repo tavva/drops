@@ -39,13 +39,21 @@ function get(url: string, options: { method?: string; host?: string } = {}): Pro
 }
 
 // Asks the OS for an unused loopback port so tests never collide with other local listeners.
+// The callback accepts only IANA dynamic ports, which Linux's ephemeral range does not
+// cover, so the test picks a free port from that range itself rather than asking for port 0.
 async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-  if (address === null || typeof address === 'string') throw new Error('Could not allocate a test port');
-  return address.port;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const port = 49_152 + Math.floor(Math.random() * (65_535 - 49_152 + 1));
+    const server = createServer();
+    const bound = await new Promise<boolean>((resolve) => {
+      server.once('error', () => resolve(false));
+      server.listen(port, '127.0.0.1', () => resolve(true));
+    });
+    if (!bound) continue;
+    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    return port;
+  }
+  throw new Error('Could not allocate a test port');
 }
 
 describe('PKCE and authorisation URL', () => {

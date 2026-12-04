@@ -20,6 +20,7 @@ const listResult: DropsListResult = {
     {
       name: 'site',
       owner: 'alice',
+      folder: 'Clients/Northwind',
       url: 'https://alice--site.content.example.com',
       updatedAt: '2026-07-16T09:00:00.000Z',
       byteSize: 1536,
@@ -30,6 +31,7 @@ const listResult: DropsListResult = {
     {
       name: 'notes',
       owner: 'bob',
+      folder: null,
       url: 'https://bob--notes.content.example.com',
       updatedAt: '2026-07-10T09:00:00.000Z',
       byteSize: 512,
@@ -191,6 +193,13 @@ describe('rendering', () => {
     expect(lines[0]).toContain('1.5 KB');
     expect(lines[0]).toContain('updated 2026-07-16');
     expect(lines[1]).toContain('1 file');
+  });
+
+  it('shows each drop\'s Drops folder, with / for the top level', () => {
+    const lines = renderDropsList(listResult).split('\n');
+    expect(lines[0]!.endsWith('  folder Clients/Northwind')).toBe(true);
+    expect(lines[1]!.endsWith('  folder /')).toBe(true);
+    expect(renderDropsList(listResult, true).split('\n')[1]!.endsWith('  folder /')).toBe(true);
   });
 
   it('renders owner/name references when listing every viewable drop', () => {

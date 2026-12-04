@@ -259,6 +259,157 @@ describe('DropsApiClient deployment', () => {
   });
 });
 
+describe('DropsApiClient deployment to a Drops folder', () => {
+  const result = {
+    instance: 'https://drops.example.com',
+    name: 'site',
+    url: 'https://alice--site.content.example.com',
+    versionId: 'version-1',
+    fileCount: 1,
+    byteSize: 4,
+    entryPath: 'index.html',
+  };
+  const deployTo = (fetch: FetchLike, folder: string) => new DropsApiClient(fetch).deployZip({
+    origin: 'https://drops.example.com',
+    token: 'secret-token',
+    name: 'site',
+    body: Buffer.from('test'),
+    contentLength: 4,
+    folder,
+  });
+
+  it('sends the folder as a query parameter', async () => {
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(jsonResponse(result, 201));
+
+    await expect(deployTo(fetch, 'Clients/North wind')).resolves.toEqual(result);
+    expect(fetch.mock.calls[0]?.[0]).toBe('https://drops.example.com/api/v1/drops/site/deployments?folder=Clients%2FNorth+wind');
+  });
+
+  it('maps a missing folder to guidance that creates it', async () => {
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(jsonResponse(
+      { error: { code: 'folder_not_found', message: 'No folder exists at that path', details: null } },
+      404,
+    ));
+
+    await expect(deployTo(fetch, 'Clients/North wind')).rejects.toMatchObject({
+      code: 'folder_not_found',
+      instance: 'https://drops.example.com',
+      details: { path: 'Clients/North wind' },
+      guidance: { examples: ["drops folder create 'Clients/North wind'"] },
+      exitCode: 4,
+    });
+  });
+
+  it('treats any other 404 as a server error', async () => {
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(new Response('missing', { status: 404 }));
+
+    await expect(deployTo(fetch, 'Clients')).rejects.toMatchObject({ code: 'server_error', exitCode: 6 });
+  });
+});
+
+describe('DropsApiClient Drops folders', () => {
+  const origin = 'https://drops.example.com';
+
+  it('lists folders with a bearer request', async () => {
+    const body = { instance: origin, folders: [{ path: 'Clients' }, { path: 'Clients/Northwind' }] };
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(jsonResponse(body));
+
+    await expect(new DropsApiClient(fetch).listFolders(origin, 'secret-token')).resolves.toEqual(body);
+    const [url, init] = fetch.mock.calls[0] ?? [];
+    expect(url).toBe('https://drops.example.com/api/v1/folders');
+    expect(init).toMatchObject({ method: 'GET', redirect: 'manual' });
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer secret-token');
+  });
+
+  it('rejects a malformed folder list as a server error', async () => {
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(jsonResponse({ instance: origin, folders: ['Clients'] }));
+
+    await expect(new DropsApiClient(fetch).listFolders(origin, 'secret-token'))
+      .rejects.toMatchObject({ code: 'server_error', exitCode: 6 });
+  });
+
+  it.each([201, 200])('creates a folder by path and accepts status %i', async (status) => {
+    const body = { instance: origin, path: 'Clients/Northwind', created: status === 201 };
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(jsonResponse(body, status));
+
+    await expect(new DropsApiClient(fetch).createFolder(origin, 'secret-token', 'Clients/Northwind')).resolves.toEqual(body);
+    const [url, init] = fetch.mock.calls[0] ?? [];
+    expect(url).toBe('https://drops.example.com/api/v1/folders');
+    expect(init).toMatchObject({ method: 'POST', body: JSON.stringify({ path: 'Clients/Northwind' }) });
+    expect(new Headers(init?.headers).get('content-type')).toBe('application/json');
+  });
+
+  it('maps an invalid folder path to a usage-class error with the server message', async () => {
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(jsonResponse(
+      { error: { code: 'invalid_folder_path', message: 'The folder must be a path', details: null } },
+      400,
+    ));
+
+    await expect(new DropsApiClient(fetch).createFolder(origin, 'secret-token', 'a\\b')).rejects.toMatchObject({
+      code: 'invalid_folder_path',
+      message: 'The folder must be a path',
+      instance: origin,
+      exitCode: 2,
+    });
+  });
+
+  it('moves a drop with the owner and path in the body', async () => {
+    const body = { instance: origin, owner: 'bob', name: 'report', folder: 'Reports' };
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(jsonResponse(body));
+
+    await expect(new DropsApiClient(fetch).moveDrop(origin, 'secret-token', { owner: 'bob', name: 'report', path: 'Reports' }))
+      .resolves.toEqual(body);
+    const [url, init] = fetch.mock.calls[0] ?? [];
+    expect(url).toBe('https://drops.example.com/api/v1/drops/report/folder');
+    expect(init).toMatchObject({ method: 'PUT', body: JSON.stringify({ path: 'Reports', owner: 'bob' }) });
+  });
+
+  it('moves the caller\'s own drop to the top level without an owner', async () => {
+    const body = { instance: origin, owner: 'alice', name: 'site', folder: null };
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(jsonResponse(body));
+
+    await expect(new DropsApiClient(fetch).moveDrop(origin, 'secret-token', { name: 'site', path: '/' })).resolves.toEqual(body);
+    expect(fetch.mock.calls[0]?.[1]).toMatchObject({ body: JSON.stringify({ path: '/' }) });
+  });
+
+  it('maps a missing folder on move to guidance that creates it', async () => {
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(jsonResponse(
+      { error: { code: 'folder_not_found', message: 'No folder exists at that path', details: null } },
+      404,
+    ));
+
+    await expect(new DropsApiClient(fetch).moveDrop(origin, 'secret-token', { name: 'site', path: 'Clients' }))
+      .rejects.toMatchObject({
+        code: 'folder_not_found',
+        guidance: { examples: ['drops folder create Clients'] },
+        exitCode: 4,
+      });
+  });
+
+  it('maps a drop that is missing or not visible to drop_not_found', async () => {
+    const fetch = vi.fn<FetchLike>().mockImplementation(async () => jsonResponse(
+      { error: { code: 'drop_not_found', message: 'No drop with that name is visible to you', details: null } },
+      404,
+    ));
+    const client = new DropsApiClient(fetch);
+
+    await expect(client.moveDrop(origin, 'secret-token', { owner: 'bob', name: 'report', path: 'Reports' }))
+      .rejects.toMatchObject({ code: 'drop_not_found', message: expect.stringContaining('"bob/report"'), exitCode: 4 });
+    await expect(client.moveDrop(origin, 'secret-token', { name: 'site', path: 'Reports' }))
+      .rejects.toMatchObject({ code: 'drop_not_found', message: expect.stringContaining('"site"'), exitCode: 4 });
+  });
+
+  it('maps a 401 to not_authenticated and other failures to server_error', async () => {
+    const unauthorised = vi.fn<FetchLike>().mockResolvedValue(jsonResponse({}, 401));
+    await expect(new DropsApiClient(unauthorised).createFolder(origin, 'secret-token', 'Clients'))
+      .rejects.toMatchObject({ code: 'not_authenticated', exitCode: 3 });
+
+    const failing = vi.fn<FetchLike>().mockResolvedValue(new Response('oops', { status: 500 }));
+    await expect(new DropsApiClient(failing).moveDrop(origin, 'secret-token', { name: 'site', path: '/' }))
+      .rejects.toMatchObject({ code: 'server_error', exitCode: 6 });
+  });
+});
+
 describe('DropsApiClient errors', () => {
   it('maps 401 to not_authenticated without exposing the bearer token', async () => {
     const token = 'drops_cli_secret';
@@ -423,6 +574,7 @@ describe('DropsApiClient listing', () => {
       entryPath: null,
       versionId: 'version-1',
       owner: 'alice',
+      folder: 'Clients/Northwind',
     }],
   };
 
@@ -461,6 +613,22 @@ describe('DropsApiClient listing', () => {
     const fetch = vi.fn<FetchLike>().mockResolvedValue(jsonResponse(body));
 
     await expect(new DropsApiClient(fetch).listDrops('https://drops.example.com', 'secret-token')).resolves.toEqual(body);
+  });
+
+  it('accepts drops at the top level with a null folder', async () => {
+    const body = { ...listBody, drops: [{ ...listBody.drops[0], folder: null }] };
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(jsonResponse(body));
+
+    await expect(new DropsApiClient(fetch).listDrops('https://drops.example.com', 'secret-token')).resolves.toEqual(body);
+  });
+
+  it.each([{ folder: 7 }, { folder: undefined }])('rejects a drop without a string or null folder as a server error %#', async ({ folder }) => {
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(
+      jsonResponse({ ...listBody, drops: [{ ...listBody.drops[0], folder }] }),
+    );
+
+    await expect(new DropsApiClient(fetch).listDrops('https://drops.example.com', 'secret-token'))
+      .rejects.toMatchObject({ code: 'server_error', exitCode: 6 });
   });
 
   it('rejects a non-string owner as a server error', async () => {

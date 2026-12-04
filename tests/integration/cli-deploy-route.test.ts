@@ -1,11 +1,11 @@
 // ABOUTME: End-to-end integration coverage for the bearer-authenticated raw ZIP deployment API.
-// ABOUTME: Pins host, CSRF, length, archive, atomic replacement, JSON, URL, and serving behaviour.
+// ABOUTME: Pins host, CSRF, length, archive, folder, atomic replacement, JSON, URL, and serving behaviour.
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import yazl from 'yazl';
 import { db } from '@/db';
-import { cliAuthorizationCodes, cliTokens, drops, sessions, users } from '@/db/schema';
+import { cliAuthorizationCodes, cliTokens, drops, folders, sessions, users } from '@/db/schema';
 import { config } from '@/config';
 import { dropOriginFor } from '@/lib/dropHost';
 import { signCookie, signDropCookie } from '@/lib/cookies';
@@ -19,6 +19,7 @@ import { buildServer } from '@/server';
 import { createSession } from '@/services/sessions';
 import { findByOwnerAndName } from '@/services/drops';
 import { commitDeployment } from '@/services/deployments';
+import { createFolder, ensureFolderPath } from '@/services/folders';
 import { listPrefix } from '@/lib/r2';
 import { resetBucket } from '../helpers/r2';
 
@@ -57,6 +58,7 @@ beforeEach(async () => {
   await db.delete(cliTokens);
   await db.delete(cliAuthorizationCodes);
   await db.delete(drops);
+  await db.delete(folders);
   await db.delete(sessions);
   await db.delete(users);
   const [owner] = await db.insert(users).values({
@@ -425,6 +427,142 @@ describe('POST /api/v1/drops/:name/deployments', () => {
       expect(response!.json()).toMatchObject({ error: { code: 'rate_limited', details: null } });
     } finally {
       await limitedApp.close();
+    }
+  });
+});
+
+describe('POST /api/v1/drops/:name/deployments?folder=', () => {
+  function deployWithQuery(name: string, query: string, body: Buffer) {
+    return appInstance.inject({
+      method: 'POST',
+      url: `/api/v1/drops/${name}/deployments?${query}`,
+      headers: {
+        host: 'drops.localtest.me',
+        authorization: `Bearer ${rawToken}`,
+        'content-type': 'application/zip',
+        'content-length': String(body.length),
+      },
+      payload: body,
+    });
+  }
+
+  async function folderIdOf(name: string) {
+    return (await findByOwnerAndName(ownerId, name))!.folderId;
+  }
+
+  it('files a new drop in an existing folder', async () => {
+    const folder = await ensureFolderPath(ownerId, 'Clients/Northwind');
+    const response = await deployWithQuery('site', 'folder=Clients%2FNorthwind', await makeZip([{ name: 'index.html', body: 'x' }]));
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({ name: 'site' });
+    expect(await folderIdOf('site')).toBe(folder.id);
+  });
+
+  it('moves an existing drop on redeploy, and leaves it alone without a folder', async () => {
+    const first = await createFolder(ownerId, 'First');
+    const second = await createFolder(ownerId, 'Second');
+    expect((await deployWithQuery('site', 'folder=First', await makeZip([{ name: 'index.html', body: '1' }]))).statusCode).toBe(201);
+    expect(await folderIdOf('site')).toBe(first.id);
+
+    expect((await deployWithQuery('site', 'folder=Second', await makeZip([{ name: 'index.html', body: '2' }]))).statusCode).toBe(201);
+    expect(await folderIdOf('site')).toBe(second.id);
+
+    expect((await deploy('site', await makeZip([{ name: 'index.html', body: '3' }]))).statusCode).toBe(201);
+    expect(await folderIdOf('site')).toBe(second.id);
+
+    expect((await deployWithQuery('site', 'folder=%2F', await makeZip([{ name: 'index.html', body: '4' }]))).statusCode).toBe(201);
+    expect(await folderIdOf('site')).toBeNull();
+  });
+
+  it('refuses a missing folder before reading the archive', async () => {
+    let commits = 0;
+    const checkedApp = await buildServer();
+    await checkedApp.register(onAppHost(async (server) => {
+      await registerRateLimit(server);
+      await registerCsrf(server);
+      await server.register(cliDeployRoute, {
+        commit: async (input, dependencies) => {
+          commits += 1;
+          return commitDeployment(input, dependencies);
+        },
+      });
+    }));
+    try {
+      await createFolder(ownerId, 'Clients');
+      const zip = await makeZip([{ name: 'index.html', body: 'never uploaded' }]);
+      const response = await checkedApp.inject({
+        method: 'POST',
+        url: '/api/v1/drops/site/deployments?folder=Clients%2FMissing',
+        headers: {
+          host: 'drops.localtest.me',
+          authorization: `Bearer ${rawToken}`,
+          'content-type': 'application/zip',
+          'content-length': String(zip.length),
+        },
+        payload: zip,
+      });
+      expect(response.statusCode).toBe(404);
+      expect(response.json()).toEqual({
+        error: { code: 'folder_not_found', message: 'No folder exists at that path', details: null },
+      });
+      expect(commits).toBe(0);
+      expect(await findByOwnerAndName(ownerId, 'site')).toBeNull();
+      expect(await listPrefix('drops/')).toEqual([]);
+    } finally {
+      await checkedApp.close();
+    }
+  });
+
+  it('rejects invalid folder paths with stable JSON', async () => {
+    const zip = await makeZip([{ name: 'index.html', body: 'x' }]);
+    for (const folder of ['a%2F%2Fb', '%2FClients', 'Clients%2F', 'a&folder=b']) {
+      const response = await deployWithQuery('site', `folder=${folder}`, zip);
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toEqual({
+        error: { code: 'invalid_folder_path', message: expect.any(String), details: null },
+      });
+    }
+    expect(await findByOwnerAndName(ownerId, 'site')).toBeNull();
+    expect(await listPrefix('drops/')).toEqual([]);
+  });
+
+  it('commits nothing and removes the upload when the folder is deleted during the upload', async () => {
+    const first = await deploy('site', await makeZip([{ name: 'index.html', body: 'first' }]));
+    expect(first.statusCode).toBe(201);
+    const oldKeys = await listPrefix('drops/');
+    await createFolder(ownerId, 'Doomed');
+
+    const racingApp = await buildServer();
+    await racingApp.register(onAppHost(async (server) => {
+      await registerRateLimit(server);
+      await registerCsrf(server);
+      await server.register(cliDeployRoute, {
+        commit: async (input, dependencies) => {
+          await db.delete(folders);
+          return commitDeployment(input, dependencies);
+        },
+      });
+    }));
+    try {
+      const zip = await makeZip([{ name: 'index.html', body: 'never current' }]);
+      const response = await racingApp.inject({
+        method: 'POST',
+        url: '/api/v1/drops/site/deployments?folder=Doomed',
+        headers: {
+          host: 'drops.localtest.me',
+          authorization: `Bearer ${rawToken}`,
+          'content-type': 'application/zip',
+          'content-length': String(zip.length),
+        },
+        payload: zip,
+      });
+      expect(response.statusCode).toBe(404);
+      expect(response.json()).toMatchObject({ error: { code: 'folder_not_found' } });
+      const drop = await findByOwnerAndName(ownerId, 'site');
+      expect(drop).toMatchObject({ currentVersion: first.json().versionId, folderId: null });
+      expect(await listPrefix('drops/')).toEqual(oldKeys);
+    } finally {
+      await racingApp.close();
     }
   });
 });

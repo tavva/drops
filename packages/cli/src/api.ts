@@ -2,7 +2,7 @@
 // ABOUTME: Maps transport and server failures to stable secret-safe CLI errors.
 import type { Readable } from 'node:stream';
 
-import { DropsCliError, type DropsCliErrorDetails } from './errors.js';
+import { DropsCliError, folderNotFoundError, type DropsCliErrorDetails } from './errors.js';
 
 export interface DropsDiscovery {
   service: 'drops';
@@ -34,6 +34,7 @@ export interface DropsDeploymentResult {
 export interface DropsListItem {
   name: string;
   owner?: string;
+  folder: string | null;
   url: string;
   updatedAt: string;
   byteSize: number;
@@ -45,6 +46,30 @@ export interface DropsListItem {
 export interface DropsListResult {
   instance: string;
   drops: DropsListItem[];
+}
+
+export interface DropsFolderListResult {
+  instance: string;
+  folders: Array<{ path: string }>;
+}
+
+export interface DropsFolderCreateResult {
+  instance: string;
+  path: string;
+  created: boolean;
+}
+
+export interface DropsMoveResult {
+  instance: string;
+  owner: string;
+  name: string;
+  folder: string | null;
+}
+
+export interface MoveDropOptions {
+  owner?: string;
+  name: string;
+  path: string;
 }
 
 export interface DropsFileEntry {
@@ -126,6 +151,7 @@ export interface DeployZipOptions {
   name: string;
   body: ZipBody;
   contentLength: number;
+  folder?: string;
   onProgress?: (uploadedBytes: number, totalBytes: number) => void;
 }
 
@@ -198,6 +224,7 @@ function isListItem(value: unknown, requireOwner: boolean): value is DropsListIt
     isRecord(value) &&
     typeof value.name === 'string' &&
     (typeof value.owner === 'string' || (!requireOwner && value.owner === undefined)) &&
+    (typeof value.folder === 'string' || value.folder === null) &&
     typeof value.url === 'string' &&
     typeof value.updatedAt === 'string' &&
     typeof value.byteSize === 'number' &&
@@ -213,6 +240,34 @@ function isListResult(value: unknown, requireOwner: boolean): value is DropsList
     typeof value.instance === 'string' &&
     Array.isArray(value.drops) &&
     value.drops.every((item) => isListItem(item, requireOwner))
+  );
+}
+
+function isFolderListResult(value: unknown): value is DropsFolderListResult {
+  return (
+    isRecord(value) &&
+    typeof value.instance === 'string' &&
+    Array.isArray(value.folders) &&
+    value.folders.every((folder) => isRecord(folder) && typeof folder.path === 'string')
+  );
+}
+
+function isFolderCreateResult(value: unknown): value is DropsFolderCreateResult {
+  return (
+    isRecord(value) &&
+    typeof value.instance === 'string' &&
+    typeof value.path === 'string' &&
+    typeof value.created === 'boolean'
+  );
+}
+
+function isMoveResult(value: unknown): value is DropsMoveResult {
+  return (
+    isRecord(value) &&
+    typeof value.instance === 'string' &&
+    typeof value.owner === 'string' &&
+    typeof value.name === 'string' &&
+    (typeof value.folder === 'string' || value.folder === null)
   );
 }
 
@@ -239,10 +294,10 @@ function isReadFilesResult(value: unknown): value is DropsReadFilesResult {
   );
 }
 
-function dropNotFound(origin: string, owner: string, name: string): DropsCliError {
+function dropNotFound(origin: string, owner: string | undefined, name: string): DropsCliError {
   return new DropsCliError({
     code: 'drop_not_found',
-    message: `No drop "${owner}/${name}" that you can view on ${origin}`,
+    message: `No drop "${owner === undefined ? name : `${owner}/${name}`}" that you can view on ${origin}`,
     instance: origin,
     guidance: { hint: 'List the drops you can view to see available references.', examples: ['drops list --all'] },
     exitCode: 4,
@@ -417,6 +472,45 @@ export class DropsApiClient {
     return result;
   }
 
+  async listFolders(origin: string, token: string): Promise<DropsFolderListResult> {
+    const response = await this.bearerRequest(origin, token, `${origin}/api/v1/folders`, { method: 'GET' });
+    if (response.status !== 200) await this.throwForResponse(response, origin, [token]);
+    const result = await jsonOrNull(response);
+    if (!isFolderListResult(result)) throw serverError(origin);
+    return result;
+  }
+
+  async createFolder(origin: string, token: string, path: string): Promise<DropsFolderCreateResult> {
+    const response = await this.bearerRequest(origin, token, `${origin}/api/v1/folders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path }),
+    });
+    if (response.status !== 200 && response.status !== 201) await this.throwForFolderResponse(response, origin, token);
+    const result = await jsonOrNull(response);
+    if (!isFolderCreateResult(result)) throw serverError(origin);
+    return result;
+  }
+
+  async moveDrop(origin: string, token: string, options: MoveDropOptions): Promise<DropsMoveResult> {
+    const response = await this.bearerRequest(
+      origin,
+      token,
+      `${origin}/api/v1/drops/${encodeURIComponent(options.name)}/folder`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: options.path, ...(options.owner === undefined ? {} : { owner: options.owner }) }),
+      },
+    );
+    if (response.status !== 200) {
+      await this.throwForFolderResponse(response, origin, token, { path: options.path, owner: options.owner, name: options.name });
+    }
+    const result = await jsonOrNull(response);
+    if (!isMoveResult(result)) throw serverError(origin);
+    return result;
+  }
+
   async readDropFiles(origin: string, token: string, owner: string, name: string): Promise<DropsReadFilesResult> {
     const url = new URL(`/api/v1/drops/${encodeURIComponent(name)}/files`, origin);
     url.searchParams.set('owner', owner);
@@ -555,10 +649,12 @@ export class DropsApiClient {
     const body = options.onProgress
       ? withProgress(options.body, options.contentLength, options.onProgress)
       : options.body;
+    const url = new URL(`/api/v1/drops/${encodeURIComponent(options.name)}/deployments`, options.origin);
+    if (options.folder !== undefined) url.searchParams.set('folder', options.folder);
     const response = await this.bearerRequest(
       options.origin,
       options.token,
-      `${options.origin}/api/v1/drops/${encodeURIComponent(options.name)}/deployments`,
+      url.href,
       {
         method: 'POST',
         headers: {
@@ -569,6 +665,10 @@ export class DropsApiClient {
         ...(options.onProgress || !(body instanceof Uint8Array) ? { duplex: 'half' as const } : {}),
       },
     );
+    if (response.status === 404 && options.folder !== undefined) {
+      const code = parseStructuredError(await jsonOrNull(response), [options.token])?.code;
+      throw code === 'folder_not_found' ? folderNotFoundError(options.origin, options.folder) : serverError(options.origin);
+    }
     if (response.status !== 200 && response.status !== 201) {
       await this.throwForResponse(response, options.origin, [options.token], true);
     }
@@ -596,6 +696,25 @@ export class DropsApiClient {
     } catch {
       throw networkError(origin);
     }
+  }
+
+  // Folder requests report bad input as exit 2 and name the missing folder or drop.
+  private async throwForFolderResponse(
+    response: Response,
+    origin: string,
+    token: string,
+    target?: { path: string; owner?: string; name: string },
+  ): Promise<never> {
+    if (response.status === 400 || response.status === 404) {
+      const body = parseStructuredError(await jsonOrNull(response), [token]);
+      if (response.status === 404 && target !== undefined) {
+        if (body?.code === 'folder_not_found') throw folderNotFoundError(origin, target.path);
+        if (body?.code === 'drop_not_found') throw dropNotFound(origin, target.owner, target.name);
+      }
+      if (response.status === 400 && body !== null) throw new DropsCliError({ ...body, instance: origin, exitCode: 2 });
+      throw serverError(origin);
+    }
+    return this.throwForResponse(response, origin, [token]);
   }
 
   private async throwForResponse(
