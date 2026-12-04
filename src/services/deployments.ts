@@ -1,9 +1,10 @@
 // ABOUTME: Transport-independent atomic deployment commit and old-version GC scheduling.
-// ABOUTME: A failed database commit immediately best-effort removes the completed upload prefix.
+// ABOUTME: A failed database commit, including a missing target folder, best-effort removes the upload prefix.
 import { sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { drops, dropVersions } from '@/db/schema';
 import { deletePrefix } from '@/lib/r2';
+import { FolderNotFound } from '@/services/folders';
 import { gcVersion } from '@/services/gc';
 import type { UploadResult } from '@/services/upload';
 
@@ -14,6 +15,8 @@ export interface DeploymentInput {
   r2Prefix: string;
   result: UploadResult;
   entryPath: string | null;
+  // The folder to file the drop in: null for the top level, undefined to leave it where it is.
+  folderId?: string | null;
 }
 
 export interface DeploymentResult {
@@ -60,6 +63,13 @@ export async function commitDeployment(
   try {
     committed = await db.transaction(async (tx) => {
       await tx.execute(sql`SET CONSTRAINTS ALL DEFERRED`);
+      if (input.folderId) {
+        // The key-share lock stops the folder being deleted before this commit lands.
+        const folder = await tx.execute<{ id: string }>(sql`
+          SELECT id FROM folders WHERE id = ${input.folderId} FOR KEY SHARE
+        `);
+        if (!folder[0]) throw new FolderNotFound();
+      }
       const observed = await tx.execute<{ id: string }>(sql`
         SELECT id FROM drops WHERE owner_id = ${input.ownerId} AND name = ${input.name}
       `);
@@ -109,18 +119,24 @@ export async function commitDeployment(
         entryPath: input.entryPath,
       });
       await tx.update(drops)
-        .set({ currentVersion: input.versionId, updatedAt: new Date() })
+        .set({
+          currentVersion: input.versionId,
+          updatedAt: new Date(),
+          ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
+        })
         .where(sql`${drops.id} = ${dropId}`);
 
       return { dropId, oldVersionId, created };
     });
   } catch (error) {
-    logger.error({ err: error, prefix: input.r2Prefix }, 'deployment commit failed');
+    const folderMissing = error instanceof FolderNotFound;
+    if (!folderMissing) logger.error({ err: error, prefix: input.r2Prefix }, 'deployment commit failed');
     try {
       await (dependencies.cleanup ?? deletePrefix)(input.r2Prefix);
     } catch (cleanupError) {
       logger.warn({ err: cleanupError, prefix: input.r2Prefix }, 'deployment cleanup failed');
     }
+    if (folderMissing) throw error;
     throw new DeploymentCommitError({ cause: error });
   }
 
