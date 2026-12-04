@@ -1,11 +1,12 @@
 // ABOUTME: Orchestrates authenticated CLI deployments across instance resolution, packaging, and upload.
-// ABOUTME: Keeps credentials origin-bound, streams archives with progress, and always removes generated files.
+// ABOUTME: Checks any Drops folder before packaging, streams archives with progress, and always removes generated files.
 import { createReadStream } from 'node:fs';
 import type { Readable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 
-import { DropsApiClient, type DropsDeploymentResult } from './api.js';
-import { invalidDropNameError, notAuthenticatedError } from './errors.js';
+import { DropsApiClient, type DropsDeploymentResult, type DropsFolderListResult } from './api.js';
+import { folderNotFoundError, invalidDropNameError, notAuthenticatedError } from './errors.js';
+import { normaliseFolderPath, TOP_LEVEL } from './folderPath.js';
 import { resolveInstance } from './instance.js';
 import { createCredentialStore } from './credentials.js';
 import type { CredentialStore } from './keychain.js';
@@ -26,6 +27,7 @@ export interface DeployOptions {
   cwd: string;
   path: string;
   name: string;
+  folder?: string;
   instance?: string;
   onProgress?: (uploadedBytes: number, totalBytes: number) => void;
   onWarning?: (message: string) => void;
@@ -34,6 +36,7 @@ export interface DeployOptions {
 export interface DeployApi {
   discover(origin: string): Promise<unknown>;
   deployZip(options: Parameters<DropsApiClient['deployZip']>[0]): Promise<DropsDeploymentResult>;
+  listFolders(origin: string, token: string): Promise<DropsFolderListResult>;
 }
 
 export interface DeployDependencies {
@@ -63,6 +66,7 @@ export async function deploy(
   if (!DROP_SLUG.test(options.name)) {
     throw invalidDropNameError(options.name, 'drops deploy ./dist --name design-preview');
   }
+  const folder = options.folder === undefined ? undefined : normaliseFolderPath(options.folder, 'deploy', true);
 
   const origin = await (dependencies.resolveInstance ?? resolveInstance)({
     cwd: options.cwd,
@@ -72,6 +76,11 @@ export async function deploy(
   if (token === null) throw notAuthenticatedError(origin, 'deploying');
 
   await dependencies.api.discover(origin);
+  // The server checks the folder too, but checking first avoids packaging and uploading for nothing.
+  if (folder !== undefined && folder !== TOP_LEVEL) {
+    const { folders } = await dependencies.api.listFolders(origin, token);
+    if (!folders.some((candidate) => candidate.path === folder)) throw folderNotFoundError(origin, folder);
+  }
   const packaged = await dependencies.packageSource(options.path, {
     registerCleanup: dependencies.registerCleanup,
     onCleanupWarning: options.onWarning,
@@ -87,6 +96,7 @@ export async function deploy(
       origin,
       token,
       name: options.name,
+      ...(folder === undefined ? {} : { folder }),
       body,
       contentLength: packaged.byteSize,
       onProgress: options.onProgress,

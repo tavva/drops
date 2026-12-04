@@ -25,6 +25,9 @@ export type HelpCommandName =
   | 'view'
   | 'open'
   | 'pull'
+  | 'folder create'
+  | 'folder list'
+  | 'move'
   | 'auth status'
   | 'logout';
 
@@ -96,10 +99,14 @@ const COMMANDS: CommandHelp[] = [
   {
     name: 'deploy',
     summary: 'Package and atomically publish one local file, folder, or zip archive.',
-    usage: 'drops deploy <path> --name <name> [--instance <origin>] [--json]',
+    usage: 'drops deploy <path> --name <name> [--folder <path>] [--instance <origin>] [--json]',
     arguments: [{ syntax: '<path>', description: 'Local file, directory, or zip archive to publish.' }],
     options: [
       { syntax: '--name <name>', description: 'Required stable drop slug; redeploying replaces it atomically.' },
+      {
+        syntax: '--folder <path>',
+        description: 'File the drop in this existing Drops folder (as on the dashboard), such as Clients/Northwind, or / for the top level.',
+      },
       { syntax: '--instance <origin>', description: 'Override the nearest repository .drops.json instance.' },
       { syntax: '--json', description: 'Write exactly one machine-readable result to stdout.' },
       { syntax: '--help', description: 'Show this command help.' },
@@ -108,10 +115,12 @@ const COMMANDS: CommandHelp[] = [
       'drops deploy ./dist --name preview',
       'drops deploy ./storybook-static --name design-system --instance https://drops.other.example',
       'drops deploy ./site.zip --name release --json',
+      'drops deploy ./dist --name preview --folder Clients/Northwind',
     ],
     notes: [
       'Run drops login <origin> before the first deployment to an instance.',
       '--instance takes precedence over the repository default.',
+      '--folder names a Drops folder on the instance, not a local directory. It must already exist: create it with drops folder create. Without --folder a redeployed drop stays in its current Drops folder.',
     ],
   },
   {
@@ -136,6 +145,7 @@ const COMMANDS: CommandHelp[] = [
     ],
     notes: [
       'Without --all only drops you own are listed.',
+      'Each drop shows the Drops folder it is filed in on the dashboard, or / at the top level; --json gives folder as a path, or null at the top level.',
       'Only drops you can view in the browser are listed or readable.',
       'Run drops login <origin> before listing an instance.',
     ],
@@ -201,6 +211,65 @@ const COMMANDS: CommandHelp[] = [
     ],
   },
   {
+    name: 'folder create',
+    summary: 'Create a Drops folder (as on the dashboard) and any missing parent folders.',
+    usage: 'drops folder create <path> [--instance <origin>] [--json]',
+    arguments: [{
+      syntax: '<path>',
+      description: 'Drops folder path with names separated by /, such as Clients/Northwind.',
+    }],
+    options: [
+      { syntax: '--instance <origin>', description: 'Override the nearest repository .drops.json instance.' },
+      { syntax: '--json', description: 'Write exactly one machine-readable result to stdout.' },
+      { syntax: '--help', description: 'Show this command help.' },
+    ],
+    examples: [
+      'drops folder create Clients/Northwind',
+      'drops folder create "Client work/2026" --json',
+    ],
+    notes: [
+      'Drops folders are shared by everyone on the instance and are not local directories.',
+      'Creating a folder that already exists succeeds without change; --json reports created as false.',
+      'Folder names are 1–64 characters with no slashes or control characters.',
+    ],
+  },
+  {
+    name: 'folder list',
+    summary: 'List every Drops folder on the instance by its full path.',
+    usage: 'drops folder list [--instance <origin>] [--json]',
+    arguments: [],
+    options: [
+      { syntax: '--instance <origin>', description: 'Override the nearest repository .drops.json instance.' },
+      { syntax: '--json', description: 'Write exactly one machine-readable result to stdout.' },
+      { syntax: '--help', description: 'Show this command help.' },
+    ],
+    examples: ['drops folder list', 'drops folder list --json'],
+    notes: ['Empty Drops folders are listed too. Each folder appears directly above its subfolders.'],
+  },
+  {
+    name: 'move',
+    summary: 'Move a drop into a Drops folder, or back to the top level.',
+    usage: 'drops move <name|owner/name> <path> [--instance <origin>] [--json]',
+    arguments: [
+      { syntax: '<name|owner/name>', description: 'Your drop name, or an owner/name you can view.' },
+      { syntax: '<path>', description: 'Existing Drops folder path such as Clients/Northwind, or / for the top level.' },
+    ],
+    options: [
+      { syntax: '--instance <origin>', description: 'Override the nearest repository .drops.json instance.' },
+      { syntax: '--json', description: 'Write exactly one machine-readable result to stdout.' },
+      { syntax: '--help', description: 'Show this command help.' },
+    ],
+    examples: [
+      'drops move preview Clients/Northwind',
+      'drops move alice/report Reports --json',
+      'drops move preview /',
+    ],
+    notes: [
+      'As on the dashboard, you can move any drop you can view, including other people\'s.',
+      'The Drops folder must already exist: create it with drops folder create.',
+    ],
+  },
+  {
     name: 'auth status',
     summary: 'Check whether the selected instance credential is present and valid.',
     usage: 'drops auth status [origin] [--instance <origin>] [--json]',
@@ -235,6 +304,8 @@ const COMMANDS: CommandHelp[] = [
     notes: ['The server token is revoked before the local credential is deleted.'],
   },
 ];
+
+const COMMAND_NAME_WIDTH = Math.max(...COMMANDS.map((item) => item.name.length)) + 1;
 
 function commandNamed(value: string): HelpCommandName | undefined {
   return COMMANDS.find((command) => command.name === value)?.name;
@@ -312,7 +383,7 @@ export function renderRootHelp(): string {
     ...QUICK_START.map((example) => `  ${example}`),
     '',
     'Commands:',
-    ...COMMANDS.map((item) => `  ${item.name.padEnd(12)} ${item.summary}`),
+    ...COMMANDS.map((item) => `  ${item.name.padEnd(COMMAND_NAME_WIDTH)} ${item.summary}`),
     '',
     'Run drops <command> --help for command details.',
     'For machine-readable help: drops help --json',

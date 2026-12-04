@@ -25,6 +25,10 @@ function dependencies(overrides: Partial<DeployDependencies> = {}) {
   const api = {
     discover: vi.fn(async (origin: string) => ({ service: 'drops' as const, apiVersion: 1 as const, appOrigin: origin })),
     deployZip: vi.fn(async () => result),
+    listFolders: vi.fn(async (origin: string) => ({
+      instance: origin,
+      folders: [{ path: 'Clients' }, { path: 'Clients/Northwind' }],
+    })),
   };
   const store = { get: vi.fn(async () => 'drops_cli_secret') };
   const packageLocalSource = vi.fn(async () => ({ path: '/tmp/upload.zip', byteSize: 8, cleanup }));
@@ -39,14 +43,74 @@ describe('parseDeployArguments', () => {
       .toEqual({ path: 'dist', name: 'sample-site', instance: 'https://drops.example.com', json: true });
   });
 
+  it('accepts one --folder', () => {
+    expect(parseDeployArguments(['dist', '--name', 'sample-site', '--folder', 'Clients/Northwind']))
+      .toEqual({ path: 'dist', name: 'sample-site', folder: 'Clients/Northwind', json: false });
+    expect(parseDeployArguments(['dist', '--name', 'sample-site', '--folder=/']))
+      .toMatchObject({ folder: '/' });
+  });
+
   it.each([
     [[], 'Provide one source path and the required --name.'],
+    [['dist', '--name', 'one', '--folder', 'a', '--folder', 'b'], '--folder'],
+    [['dist', '--name', 'one', '--folder'], 'Invalid arguments'],
     [['one', 'two', '--name', 'sample'], 'exactly one source path'],
     [['dist'], '--name'],
     [['dist', '--name', 'one', '--name', 'two'], '--name'],
     [['dist', '--name', 'one', '--instance', 'https://one.example.com', '--instance', 'https://two.example.com'], '--instance'],
   ])('rejects invalid deploy arguments %#', (argv, message) => {
     expect(() => parseDeployArguments(argv)).toThrow(expect.objectContaining({ exitCode: 2, message: expect.stringContaining(message) }));
+  });
+});
+
+describe('deploy to a Drops folder', () => {
+  it('checks the folder exists, then sends its normalised path with the upload', async () => {
+    const setup = dependencies({ resolveInstance: vi.fn(async () => 'https://drops.example.com') });
+
+    await deploy({ cwd: '/repo', path: 'dist', name: 'sample-site', folder: ' Clients / Northwind ' }, setup.deps);
+
+    expect(setup.api.listFolders).toHaveBeenCalledWith('https://drops.example.com', 'drops_cli_secret');
+    expect(setup.api.deployZip).toHaveBeenCalledWith(expect.objectContaining({ folder: 'Clients/Northwind' }));
+  });
+
+  it('sends / for the top level without listing folders', async () => {
+    const setup = dependencies({ resolveInstance: vi.fn(async () => 'https://drops.example.com') });
+
+    await deploy({ cwd: '/repo', path: 'dist', name: 'sample-site', folder: '/' }, setup.deps);
+
+    expect(setup.api.listFolders).not.toHaveBeenCalled();
+    expect(setup.api.deployZip).toHaveBeenCalledWith(expect.objectContaining({ folder: '/' }));
+  });
+
+  it('leaves the folder out of the upload when none is given', async () => {
+    const setup = dependencies({ resolveInstance: vi.fn(async () => 'https://drops.example.com') });
+
+    await deploy({ cwd: '/repo', path: 'dist', name: 'sample-site' }, setup.deps);
+
+    expect(setup.api.listFolders).not.toHaveBeenCalled();
+    expect(setup.api.deployZip.mock.calls[0]![0]).not.toHaveProperty('folder');
+  });
+
+  it('fails before packaging when the folder does not exist, pointing to folder create', async () => {
+    const setup = dependencies({ resolveInstance: vi.fn(async () => 'https://drops.example.com') });
+
+    await expect(deploy({ cwd: '/repo', path: 'dist', name: 'sample-site', folder: 'Clients/Missing' }, setup.deps))
+      .rejects.toMatchObject({
+        code: 'folder_not_found',
+        instance: 'https://drops.example.com',
+        guidance: { examples: ['drops folder create Clients/Missing'] },
+        exitCode: 4,
+      });
+    expect(setup.packageLocalSource).not.toHaveBeenCalled();
+    expect(setup.api.deployZip).not.toHaveBeenCalled();
+  });
+
+  it.each(['/Clients', 'Clients/', 'a//b', ''])('rejects the malformed folder path %j before any network request', async (folder) => {
+    const setup = dependencies({ resolveInstance: vi.fn(async () => 'https://drops.example.com') });
+
+    await expect(deploy({ cwd: '/repo', path: 'dist', name: 'sample-site', folder }, setup.deps))
+      .rejects.toMatchObject({ code: 'invalid_folder_path', details: { path: folder }, exitCode: 2 });
+    expect(setup.deps.resolveInstance).not.toHaveBeenCalled();
   });
 });
 

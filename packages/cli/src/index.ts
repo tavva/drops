@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ABOUTME: Parses Drops CLI commands and applies the shared output and process-exit contract.
-// ABOUTME: Exposes repository setup, persistent browser authentication, and authenticated deployment.
+// ABOUTME: Exposes repository setup, browser authentication, deployment, reading, and Drops folder commands.
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -16,8 +16,23 @@ import {
 } from './commands/list.js';
 import { parseLoginArguments, runLoginCommand } from './commands/login.js';
 import { parseLogoutArguments, runLogoutCommand } from './commands/logout.js';
+import {
+  parseFolderCreateArguments,
+  parseFolderListArguments,
+  parseMoveArguments,
+  renderFolderCreated,
+  renderFolderList,
+  renderMoveResult,
+} from './commands/folder.js';
 import { createDeployDependencies, type DeployDependencies } from './deploy.js';
 import { DropsCliError } from './errors.js';
+import {
+  createFolder,
+  createFolderDependencies,
+  listFolders,
+  moveDrop,
+  type FolderDependencies,
+} from './folders.js';
 import {
   commandHelpValue,
   argumentErrorMessage,
@@ -48,6 +63,7 @@ export interface CliDependencies {
   list?: ListDependencies;
   view?: ViewDependencies;
   pull?: PullDependencies;
+  folders?: FolderDependencies;
 }
 
 interface CommandResult {
@@ -160,6 +176,32 @@ const dispatch: CommandDispatcher = async (argv, cwd, diagnostic = () => {}, dep
     return { value: { ...result }, human: result.url };
   }
 
+  if (command === 'folder') {
+    if (argv[1] === 'create') {
+      const parsed = parseFolderCreateArguments(argv.slice(2));
+      const result = await createFolder(
+        { cwd, path: parsed.positionals[0]!, instance: parsed.instance },
+        dependencies.folders,
+      );
+      return { value: { ...result }, human: renderFolderCreated(result) };
+    }
+    if (argv[1] === 'list') {
+      const parsed = parseFolderListArguments(argv.slice(2));
+      const result = await listFolders({ cwd, instance: parsed.instance }, dependencies.folders);
+      return { value: { ...result }, human: renderFolderList(result) };
+    }
+    throw commandUsageError('folder list', 'The folder command supports folder create and folder list.');
+  }
+
+  if (command === 'move') {
+    const parsed = parseMoveArguments(argv.slice(1));
+    const result = await moveDrop(
+      { cwd, reference: parsed.positionals[0]!, path: parsed.positionals[1]!, instance: parsed.instance },
+      dependencies.folders,
+    );
+    return { value: { ...result }, human: renderMoveResult(result) };
+  }
+
   if (command === 'pull') {
     const parsed = parsePullArguments(argv.slice(1));
     const result = await pull({ ...parsed, cwd }, dependencies.pull);
@@ -236,5 +278,6 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
     list: createListDependencies(),
     view: createViewDependencies(),
     pull: createPullDependencies(lifecycle.register),
+    folders: createFolderDependencies(),
   });
 }

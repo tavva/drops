@@ -78,6 +78,7 @@ export function renderDropsList(result: DropsListResult, all = false): string {
     `${drop.fileCount} ${drop.fileCount === 1 ? 'file' : 'files'}`,
     formatByteSize(drop.byteSize),
     `updated ${drop.updatedAt.slice(0, 10)}`,
+    `folder ${drop.folder ?? '/'}`,
   ].join('  ')).join('\n');
 }
 

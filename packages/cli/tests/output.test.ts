@@ -136,7 +136,7 @@ describe('human output', () => {
       code: 'usage_error',
       message: 'Provide one source path and the required --name.',
       guidance: {
-        usage: 'drops deploy <path> --name <name> [--instance <origin>] [--json]',
+        usage: 'drops deploy <path> --name <name> [--folder <path>] [--instance <origin>] [--json]',
         hint: 'Run drops deploy --help for full command details.',
         examples: ['drops deploy ./dist --name preview'],
       },
@@ -146,7 +146,7 @@ describe('human output', () => {
     expect(captured.stdout).toBe('');
     expect(captured.stderr).toBe([
       'Error [usage_error]: Provide one source path and the required --name.',
-      'Usage: drops deploy <path> --name <name> [--instance <origin>] [--json]',
+      'Usage: drops deploy <path> --name <name> [--folder <path>] [--instance <origin>] [--json]',
       'Hint: Run drops deploy --help for full command details.',
       'Examples:',
       '  drops deploy ./dist --name preview',
@@ -197,7 +197,7 @@ describe('runCli', () => {
         message: 'Provide one source path and the required --name.',
         instance: null,
         details: null,
-        usage: 'drops deploy <path> --name <name> [--instance <origin>] [--json]',
+        usage: 'drops deploy <path> --name <name> [--folder <path>] [--instance <origin>] [--json]',
         hint: 'Run drops deploy --help for full command details.',
         examples: ['drops deploy ./dist --name preview'],
       },

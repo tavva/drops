@@ -73,6 +73,24 @@ export function invalidReferenceError(reference: string, example: string): Drops
   });
 }
 
+function shellArgument(value: string): string {
+  return /^[A-Za-z0-9_./-]+$/u.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+export function folderNotFoundError(origin: string, path: string): DropsCliError {
+  return new DropsCliError({
+    code: 'folder_not_found',
+    message: `No Drops folder "${path}" on ${origin}`,
+    instance: origin,
+    details: { path },
+    guidance: {
+      hint: 'Create the Drops folder first; any missing parent folders are created with it.',
+      examples: [`drops folder create ${shellArgument(path)}`],
+    },
+    exitCode: 4,
+  });
+}
+
 export class DropsCliError extends Error {
   readonly code: string;
   readonly instance: string | null;
