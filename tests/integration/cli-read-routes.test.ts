@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { db } from '@/db';
-import { cliTokens, drops, users } from '@/db/schema';
+import { cliTokens, drops, folders, users } from '@/db/schema';
 import { config } from '@/config';
 import { dropOriginFor } from '@/lib/dropHost';
 import { putObject } from '@/lib/r2';
@@ -14,6 +14,7 @@ import { registerRateLimit } from '@/middleware/rateLimit';
 import { cliReadRoutes } from '@/routes/cli/read';
 import { buildServer } from '@/server';
 import { createDropAndVersion } from '@/services/drops';
+import { createFolder, ensureFolderPath } from '@/services/folders';
 import { addViewer } from '@/services/dropViewers';
 import { setIncludeDomain, setViewMode, type ViewMode } from '@/services/permissions';
 import { resetBucket } from '../helpers/r2';
@@ -38,6 +39,7 @@ beforeEach(async () => {
   await resetBucket();
   await db.delete(cliTokens);
   await db.delete(drops);
+  await db.delete(folders);
   await db.delete(users);
   const [owner] = await db.insert(users).values({
     email: `${randomUUID()}@example.com`,
@@ -116,6 +118,7 @@ describe('GET /api/v1/drops', () => {
     expect(payload.drops[1]).toEqual({
       name: 'older',
       owner: 'alice',
+      folder: null,
       url: dropOriginFor('alice', 'older'),
       updatedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/u),
       byteSize: 10,
@@ -123,6 +126,31 @@ describe('GET /api/v1/drops', () => {
       entryPath: null,
       versionId: first.versionId,
     });
+  });
+});
+
+describe('GET /api/v1/drops folders', () => {
+  it('gives each of the caller\'s drops its full folder path, or null at the top level', async () => {
+    const nested = await ensureFolderPath(ownerId, 'Clients/Northwind');
+    const filed = await createDropAndVersion(ownerId, 'filed', { r2Prefix: `drops/${randomUUID()}/`, byteSize: 1, fileCount: 1 });
+    await db.update(drops).set({ folderId: nested.id }).where(eq(drops.id, filed.dropId));
+    await createDropAndVersion(ownerId, 'loose', { r2Prefix: `drops/${randomUUID()}/`, byteSize: 1, fileCount: 1 });
+
+    const response = await get('/api/v1/drops');
+    expect(response.statusCode).toBe(200);
+    const byName = Object.fromEntries(response.json().drops.map((d: { name: string; folder: unknown }) => [d.name, d.folder]));
+    expect(byName).toEqual({ filed: 'Clients/Northwind', loose: null });
+  });
+
+  it('gives other owners\' drops their folder path with scope=all', async () => {
+    const reports = await createFolder(ownerId, 'Reports');
+    const bob = await insertBob();
+    const shared = await bobDrop(bob.id, 'shared', 'public');
+    await db.update(drops).set({ folderId: reports.id }).where(eq(drops.id, shared.dropId));
+
+    const response = await get('/api/v1/drops?scope=all');
+    expect(response.statusCode).toBe(200);
+    expect(response.json().drops).toEqual([expect.objectContaining({ owner: 'bob', name: 'shared', folder: 'Reports' })]);
   });
 });
 
@@ -159,6 +187,7 @@ describe('GET /api/v1/drops scopes', () => {
     expect(byName.mine).toEqual({
       name: 'mine',
       owner: 'alice',
+      folder: null,
       url: dropOriginFor('alice', 'mine'),
       updatedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/u),
       byteSize: 1,

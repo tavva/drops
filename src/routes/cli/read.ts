@@ -15,6 +15,7 @@ import {
 } from '@/services/drops';
 import { isMemberEmail } from '@/services/allowlist';
 import { isViewerAllowed } from '@/services/dropViewers';
+import { folderPathsById } from '@/services/folders';
 import { canView } from '@/services/permissions';
 import { findByUsername } from '@/services/users';
 
@@ -64,10 +65,12 @@ async function visibleToCaller(user: { id: string; email: string }, drops: DropL
   return kept;
 }
 
-function toListEntry(drop: DropSummary, owner: string) {
+function toListEntry(drop: DropSummary, owner: string, folderPaths: Map<string, string>) {
   return {
     name: drop.name,
     owner,
+    // A folder deleted since the paths were read leaves its drops at the top level.
+    folder: drop.folderId === null ? null : folderPaths.get(drop.folderId) ?? null,
     url: dropOriginFor(owner, drop.name),
     updatedAt: drop.updatedAt.toISOString(),
     byteSize: drop.version?.byteSize ?? 0,
@@ -90,19 +93,20 @@ export const cliReadRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/v1/drops', { preHandler: requireCliToken }, async (request, reply) => {
     const { scope = 'mine' } = request.query as { scope?: unknown };
     const user = request.user!;
+    if (scope !== 'all' && scope !== 'mine') return apiError(reply, 400, 'invalid_scope');
+    const folderPaths = await folderPathsById();
     if (scope === 'all') {
       const candidates = await listAllVisibleUnpaged({ id: user.id, email: user.email });
       const visible = (await visibleToCaller(user, candidates)).filter((drop) => drop.ownerUsername !== null);
       return {
         instance: config.APP_ORIGIN,
-        drops: visible.map((drop) => toListEntry(drop, drop.ownerUsername!)),
+        drops: visible.map((drop) => toListEntry(drop, drop.ownerUsername!, folderPaths)),
       };
     }
-    if (scope !== 'mine') return apiError(reply, 400, 'invalid_scope');
     const summaries = await listByOwner(user.id);
     return {
       instance: config.APP_ORIGIN,
-      drops: summaries.map((drop) => toListEntry(drop, user.username!)),
+      drops: summaries.map((drop) => toListEntry(drop, user.username!, folderPaths)),
     };
   });
 
